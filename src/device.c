@@ -81,26 +81,32 @@ static BPTR WiFi_Expunge(REGARG(struct WiFiBase * WiFiBase, "a6"))
             OpenDevice((CONST_STRPTR)"timer.device", UNIT_VBLANK, (struct IORequest *)tr, 0);
         }
 
-        /* Stop tasks */
-        D(bug("[WiFi] Killing receiver task\n"));
-        Signal(WiFiBase->w_SDIO->s_ReceiverTask, SIGBREAKF_CTRL_C);
-        D(bug("[WiFi] Killing unit task\n"));
-        Signal(WiFiBase->w_Unit->wu_Task, SIGBREAKF_CTRL_C);
+        /* Stop tasks (guard against NULL if init failed) */
+        if (WiFiBase->w_SDIO && WiFiBase->w_SDIO->s_ReceiverTask) {
+            D(bug("[WiFi] Killing receiver task\n"));
+            Signal(WiFiBase->w_SDIO->s_ReceiverTask, SIGBREAKF_CTRL_C);
+        }
+        if (WiFiBase->w_Unit && WiFiBase->w_Unit->wu_Task) {
+            D(bug("[WiFi] Killing unit task\n"));
+            Signal(WiFiBase->w_Unit->wu_Task, SIGBREAKF_CTRL_C);
+        }
 
         /* Wait for unit and receiver tasks to finish */
-        do {
+        while ((WiFiBase->w_SDIO && WiFiBase->w_SDIO->s_ReceiverTask != 0) ||
+               (WiFiBase->w_Unit && WiFiBase->w_Unit->wu_Task != 0)) {
             if (tr) {
                 tr->tr_time.tv_micro = 250000;
                 tr->tr_time.tv_secs = 0;
                 tr->tr_node.io_Command = TR_ADDREQUEST;
                 DoIO(&tr->tr_node);
             }
-            D(bug("[WiFi] Receiver: %08lx, Unit: %08lx\n", (ULONG)WiFiBase->w_SDIO->s_ReceiverTask, (ULONG)WiFiBase->w_Unit->wu_Task));
-        } while(WiFiBase->w_SDIO->s_ReceiverTask != 0 || WiFiBase->w_Unit->wu_Task != 0);
+        }
 
-        CloseDevice(&tr->tr_node);
-        DeleteIORequest(tr);
-        DeleteMsgPort(port);
+        if (tr) {
+            CloseDevice(&tr->tr_node);
+            DeleteIORequest(tr);
+        }
+        if (port) DeleteMsgPort(port);
 
         D(bug("[WiFi] Both tasks finished\n"));
 
@@ -148,9 +154,11 @@ void WiFi_Open(REGARG(struct IOSana2Req * io, "a1"), REGARG(LONG unitNumber, "d0
 
     D(bug("[WiFi] WiFi_Open(%08lx, %ld, %lx)\n", (ULONG)io, unitNumber, flags));
 
-    if (unitNumber != 0)
+    if (unitNumber != 0 || unit == NULL)
     {
-        error = IOERR_OPENFAIL;
+        io->ios2_Req.io_Unit = NULL;
+        io->ios2_Req.io_Error = IOERR_OPENFAIL;
+        return;
     }
     
     if (io->ios2_Req.io_Message.mn_Length < sizeof(struct IOSana2Req))

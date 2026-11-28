@@ -39,17 +39,7 @@
 #define BCMA_NS_ROM_IOST_BOOT_DEV_NAND	0x0001
 #define BCMA_NS_ROM_IOST_BOOT_DEV_ROM	0x0002
 
-static inline void delay_us(ULONG us, struct WiFiBase *WiFiBase)
-{
-    (void)WiFiBase;
-    ULONG timer = LE32(*(volatile ULONG*)0xf2003004);
-    ULONG end = timer + us;
-
-    if (end < timer) {
-        while (end < LE32(*(volatile ULONG*)0xf2003004)) asm volatile("nop");
-    }
-    while (end > LE32(*(volatile ULONG*)0xf2003004)) asm volatile("nop");
-}
+extern void delay_us(ULONG us, struct WiFiBase *WiFiBase);
 
 static struct Core *brcm_chip_get_core(struct Chip *chip, UWORD coreID)
 {
@@ -1334,8 +1324,16 @@ int chip_init(struct SDIO *sdio)
         }
     }
 
-    /* Restore previous clock setting */#
-    sdio->WriteByte(SD_FUNC_BAK, SBSDIO_FUNC1_CHIPCLKCSR, saveclk, sdio);
+    /*
+     * Anti-hang fix: keep HT clock requested (SBSDIO_HT_AVAIL_REQ) and assert
+     * KSO (Keep SDIO On, SBSDIO_FUNC1_SLEEPCSR = 0x1001F bit 0) so the chip
+     * PMU never puts the SDIO backplane to sleep after a few minutes of idle.
+     */
+    sdio->WriteByte(SD_FUNC_BAK, SBSDIO_FUNC1_CHIPCLKCSR, saveclk | SBSDIO_HT_AVAIL_REQ, sdio);
+    sdio->WriteByte(SD_FUNC_BAK, 0x1001F, 0x01, sdio);
+    D(bug("[WiFi] Keep-awake: CHIPCLKCSR=%02lx SLEEPCSR=%02lx\n",
+          (ULONG)sdio->ReadByte(SD_FUNC_BAK, SBSDIO_FUNC1_CHIPCLKCSR, sdio),
+          (ULONG)sdio->ReadByte(SD_FUNC_BAK, 0x1001F, sdio)));
 
     /* Allow full data communication using DPC from now on. */
 	//brcmf_sdiod_change_state(bus->sdiodev, BRCMF_SDIOD_DATA);
