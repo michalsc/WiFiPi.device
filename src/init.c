@@ -78,6 +78,8 @@ const struct ModelDesc FirmwareMatrix[] =
     { (CONST_STRPTR)"raspberrypi,3-model-b-plus", model3bplusDesc },
     { (CONST_STRPTR)"raspberrypi,4-model-b", model4bDesc },
     { (CONST_STRPTR)"raspberrypi,4-compute-module", modelCM4Desc },
+    { (CONST_STRPTR)"raspberrypi,5-model-b", model4bDesc },
+    { (CONST_STRPTR)"raspberrypi,5-compute-module", modelCM4Desc },
     { NULL, NULL }
 };
 
@@ -680,6 +682,27 @@ struct WiFiBase * WiFi_Init(REGARG(struct WiFiBase *base, "d0"), REGARG(BPTR seg
     {
         APTR key;
 
+        /* Check for Raspberry Pi 5 (/emu68/bcm2712-sdio2 mapped by Emu68 early boot) */
+        key = DT_OpenKey((CONST_STRPTR)"/emu68/bcm2712-sdio2");
+        if (key)
+        {
+            const ULONG *reg  = DT_GetPropValue(DT_FindProperty(key, (CONST_STRPTR)"reg"));
+            const ULONG *mbox = DT_GetPropValue(DT_FindProperty(key, (CONST_STRPTR)"mbox-reg"));
+            const ULONG *clk  = DT_GetPropValue(DT_FindProperty(key, (CONST_STRPTR)"clock-hz"));
+
+            WiFiBase->w_IsPi5     = 1;
+            WiFiBase->w_SDIOBase  = reg  ? (APTR)reg[0]  : (APTR)0xf2300000;
+            WiFiBase->w_MailBox   = mbox ? (APTR)mbox[0] : (APTR)0xf2013880;
+            WiFiBase->w_GPIOBase  = NULL;
+            WiFiBase->w_SDIOClock = 200000000UL; /* BCM2712 clk-emmc2 / CAP0[15:8]=0xC8 = 200 MHz */
+            (void)clk;
+            DT_CloseKey(key);
+
+            D(bug("[WiFi] Pi 5 BCM2712 SDIO2 @ %08lx, Mailbox @ %08lx, clk=%ld MHz\n",
+                  (ULONG)WiFiBase->w_SDIOBase, (ULONG)WiFiBase->w_MailBox, WiFiBase->w_SDIOClock / 1000000));
+        }
+        else
+        {
         /* Get VC4 physical address of mailbox interface. Subsequently it will be translated to m68k physical address */
         key = DT_OpenKey((CONST_STRPTR)"/aliases");
         if (key)
@@ -812,42 +835,6 @@ struct WiFiBase * WiFi_Init(REGARG(struct WiFiBase *base, "d0"), REGARG(BPTR seg
         tmp &= 0xffff000f;  // Clear PU/PD setting for GPIO 34..39
         tmp |= 0x00005540;  // 01 in 35..59 == pull-up
         wr32(WiFiBase->w_GPIOBase, 0xec, tmp);
-#if 0
-        D(bug("[WiFi] Enable GPCLK2, 32kHz on GPIO43 and output on GPIO41\n"));
-
-        tmp = rd32(WiFiBase->w_GPIOBase, 0x10);
-        tmp &= ~(7 << 9);   // Clear ALT-config for GPIO43
-        tmp |= 4 << 9;      // GPIO43 to ALT0 == low speed clock
-        tmp &= ~(7 << 3);   // Clear ALT-config for GPIO41
-        tmp |= 1 << 3;      // Set GPIO41 as output
-        wr32(WiFiBase->w_GPIOBase, 0x10, tmp);
-
-        D(bug("[WiFi] GP2CTL = %08lx\n", rd32((void*)0xf2101000, 0x80)));
-        D(bug("[WiFi] GP2DIV = %08lx\n", rd32((void*)0xf2101000, 0x84)));
-
-        D(bug("[WiFi] Setting GPCLK2 to 32kHz\n"));
-
-        D(bug("[WiFi] Stopping clock...\n"));
-        wr32((void*)0xf2101000, 0x80, 0x5a000000 | (rd32((void*)0xf2101000, 0x80) & ~0x10));
-
-        while(rd32((void*)0xf2101000, 0x80) & 0x80);
-
-        D(bug("[WiFi] Clock stopped, GP2CTL = %08lx...\n", rd32((void*)0xf2101000, 0x80)));
-
-        /* Clock source is oscillator, divier for 32kHz */
-        wr32((void*)0xf2101000, 0x80, 0x5a000001);
-        wr32((void*)0xf2101000, 0x84, 0x5a249000);
-
-        D(bug("[WiFi] Starting clock...\n"));
-        wr32((void*)0xf2101000, 0x80, 0x5a000000 | (rd32((void*)0xf2101000, 0x80) | 0x10));
-
-        while(0 == (rd32((void*)0xf2101000, 0x80) & 0x80));
-
-        D(bug("[WiFi] Clock is up...\n"));
-
-        D(bug("[WiFi] GP2CTL = %08lx\n", rd32((void*)0xf2101000, 0x80)));
-        D(bug("[WiFi] GP2DIV = %08lx\n", rd32((void*)0xf2101000, 0x84)));
-#endif
         D(bug("[WiFi] Enabling EMMC clock\n"));
         ULONG clk = get_clock_state(1, WiFiBase);
         D(bug("[WiFi] Old clock state: %lx\n", clk));
@@ -899,6 +886,7 @@ struct WiFiBase * WiFi_Init(REGARG(struct WiFiBase *base, "d0"), REGARG(BPTR seg
             D(bug(" %ld", get_extgpio_state(i, WiFiBase)));
         }
         D(bug("\n"));
+        } /* end Pi 3/4 else */
 
         if (FindTask(NULL)->tc_Node.ln_Type == NT_PROCESS)
         {
@@ -925,7 +913,43 @@ struct WiFiBase * WiFi_Init(REGARG(struct WiFiBase *base, "d0"), REGARG(BPTR seg
                 
                 StartUnitTask(unit);
                 WiFiBase->w_Unit = unit;
+                WiFiBase->w_DiagStep = 0xFF; /* OK */
             }
+            else
+            {
+                WiFiBase->w_DiagStep = 20; /* chip_init failed */
+            }
+        }
+    }
+
+    if (WiFiBase->w_DosBase)
+    {
+        struct Library *DOSBase = WiFiBase->w_DosBase;
+        BPTR f = Open((CONST_STRPTR)"RAM:T/wifipi_diag.txt", MODE_NEWFILE);
+        if (f)
+        {
+            static const char hx[] = "0123456789ABCDEF";
+            char line[128];
+            ULONG vals[8];
+            vals[0] = ((ULONG)WiFiBase->w_IsPi5 << 24) | ((ULONG)WiFiBase->w_DiagStep << 16) |
+                      ((WiFiBase->w_SDIO != NULL) ? 1UL : 0UL) | ((WiFiBase->w_Unit != NULL) ? 2UL : 0UL);
+            vals[1] = WiFiBase->w_DiagVal;
+            vals[2] = WiFiBase->w_SDIOBase ? rd32(WiFiBase->w_SDIOBase, EMMC_CONTROL0) : 0;
+            vals[3] = WiFiBase->w_SDIOBase ? rd32(WiFiBase->w_SDIOBase, EMMC_CONTROL1) : 0;
+            vals[4] = WiFiBase->w_SDIOBase ? rd32(WiFiBase->w_SDIOBase, 0x444) : 0;
+            vals[5] = WiFiBase->w_IsPi5 ? rd32((APTR)0xF2508500UL, 0x04) : 0;
+            vals[6] = WiFiBase->w_IsPi5 ? rd32((APTR)0xF2504100UL, 0x0C) : 0;
+            vals[7] = WiFiBase->w_IsPi5 ? rd32((APTR)0xF2504100UL, 0x10) : 0;
+            int p = 0;
+            for (int v = 0; v < 8; v++)
+            {
+                if (v) line[p++] = ' ';
+                for (int b = 7; b >= 0; b--)
+                    line[p++] = hx[(vals[v] >> (b * 4)) & 0xF];
+            }
+            line[p++] = '\n';
+            Write(f, line, p);
+            Close(f);
         }
     }
 
