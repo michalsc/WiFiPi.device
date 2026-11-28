@@ -37,6 +37,9 @@
 /* NEW: Report changes of operational state */
 #define S2INFO_OperState      (TAG_USER + 20)
 
+/* Extension: Direct PSK passphrase/64-hex-char PMK for firmware WPA/WPA2 supplicant */
+#define S2INFO_PSK            (TAG_USER + 30)
+
 /* Wireless Commands */
 
 #define S2_GETSIGNALQUALITY 0xc010

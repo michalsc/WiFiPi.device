@@ -19,6 +19,7 @@
 #else
 #include <proto/exec.h>
 #include <proto/utility.h>
+#include <proto/devicetree.h>
 #include <proto/dos.h>
 #include <proto/timer.h>
 #endif
@@ -222,6 +223,26 @@ void StartUnit(struct WiFiUnit *unit)
 #endif
 
     PacketGetVar(WiFiBase->w_SDIO, "cur_etheraddr", unit->wu_OrigEtherAddr, 6);
+
+    if (WiFiBase->w_IsPi5 && WiFiBase->w_DeviceTreeBase)
+    {
+        APTR DeviceTreeBase = WiFiBase->w_DeviceTreeBase;
+        APTR wkey = DT_OpenKey((CONST_STRPTR)"/axi/mmc@1100000/wifi@1");
+        if (wkey)
+        {
+            APTR prop = DT_FindProperty(wkey, (CONST_STRPTR)"local-mac-address");
+            if (prop)
+            {
+                const UBYTE *mac = (const UBYTE *)DT_GetPropValue(prop);
+                if (mac && (mac[0] | mac[1] | mac[2] | mac[3] | mac[4] | mac[5]) != 0)
+                {
+                    CopyMem((APTR)mac, unit->wu_OrigEtherAddr, 6);
+                    PacketSetVar(WiFiBase->w_SDIO, "cur_etheraddr", unit->wu_OrigEtherAddr, 6);
+                }
+            }
+            DT_CloseKey(wkey);
+        }
+    }
 
     D(bug("[WiFi.0] Ethernet addr: %02lx:%02lx:%02lx:%02lx:%02lx:%02lx\n",
         unit->wu_OrigEtherAddr[0], unit->wu_OrigEtherAddr[1], unit->wu_OrigEtherAddr[2],
@@ -908,6 +929,79 @@ static int Do_S2_SETOPTIONS(struct IOSana2Req *io)
         PacketSetVarInt(WiFiBase->w_SDIO, "mfp", 0);
     }
 
+    /* Optional direct PSK for built-in firmware WPA/WPA2-PSK supplicant (used by WiFiCTL) */
+    ti = FindTagItem(S2INFO_PSK, io->ios2_Data);
+    if (ti != NULL && ti->ti_Data != 0 && ((CONST_STRPTR)ti->ti_Data)[0] != '\0')
+    {
+        CONST_STRPTR psk = (CONST_STRPTR)ti->ti_Data;
+        ULONG psk_len = _strlen(psk);
+        struct {
+            UWORD key_len;
+            UWORD flags;
+            UBYTE key[65];
+            UBYTE pad[3];
+        } pmk;
+
+        _bzero(&pmk, sizeof(pmk));
+
+        /* Detect 64-hex-char raw 32-byte PMK vs ASCII passphrase */
+        int is_hex_pmk = (psk_len == 64);
+        if (is_hex_pmk)
+        {
+            for (ULONG i = 0; i < 64; i++)
+            {
+                UBYTE c = (UBYTE)psk[i];
+                if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')))
+                {
+                    is_hex_pmk = 0;
+                    break;
+                }
+            }
+        }
+
+        if (is_hex_pmk)
+        {
+            for (ULONG i = 0; i < 32; i++)
+            {
+                UBYTE hi = (UBYTE)psk[i * 2];
+                UBYTE lo = (UBYTE)psk[i * 2 + 1];
+                hi = (hi >= 'a') ? (hi - 'a' + 10) : (hi >= 'A') ? (hi - 'A' + 10) : (hi - '0');
+                lo = (lo >= 'a') ? (lo - 'a' + 10) : (lo >= 'A') ? (lo - 'A' + 10) : (lo - '0');
+                pmk.key[i] = (UBYTE)((hi << 4) | lo);
+            }
+            pmk.key_len = LE16(32);
+            pmk.flags = 0;
+        }
+        else
+        {
+            if (psk_len > 63) psk_len = 63;
+            CopyMem((APTR)psk, pmk.key, psk_len);
+            pmk.key_len = LE16((UWORD)psk_len);
+            pmk.flags = LE16(1); /* BWFM_WSEC_PASSPHRASE */
+        }
+
+        PacketSetVarInt(WiFiBase->w_SDIO, "sup_wpa", 1);
+        PacketSetVarInt(WiFiBase->w_SDIO, "sup_wpa2_eapver", (ULONG)-1);
+        PacketSetVarInt(WiFiBase->w_SDIO, "sup_wpa_tmo", 2500);
+        PacketSetVarInt(WiFiBase->w_SDIO, "mfp", BRCMF_MFP_NONE);
+
+        if (!ie_found)
+        {
+            /* Standard CYW43455 WPA2-PSK (AES-CCMP) via WLC ioctls */
+            PacketCmdInt(WiFiBase->w_SDIO, 20, 1);            /* WLC_SET_INFRA = 1 */
+            PacketCmdInt(WiFiBase->w_SDIO, 22, 0);            /* WLC_SET_AUTH = OPEN (0) */
+            PacketCmdInt(WiFiBase->w_SDIO, 134, AES_ENABLED); /* WLC_SET_WSEC = AES_ENABLED (4) */
+            PacketCmdInt(WiFiBase->w_SDIO, 165, WPA2_AUTH_PSK); /* WLC_SET_WPA_AUTH = WPA2_AUTH_PSK (0x80) */
+        }
+
+        PacketCmdSet(WiFiBase->w_SDIO, BRCMF_C_SET_WSEC_PMK, &pmk, 68);
+        D(bug("[WiFi.0] Firmware sup_wpa=1 enabled (len=%ld, hex=%ld)\n", psk_len, (ULONG)is_hex_pmk));
+    }
+    else
+    {
+        PacketSetVarInt(WiFiBase->w_SDIO, "sup_wpa", 0);
+    }
+
     PacketSetVar(WiFiBase->w_SDIO, "join", &unit->wu_JoinParams, sizeof(struct ExtJoinParams));
 
     return 1;
@@ -1459,7 +1553,7 @@ static int Do_S2_CONFIGINTERFACE(struct IOSana2Req *io)
         struct JoinPrefParams jpp[2];
         jpp[0].jp_Type = JOIN_PREF_RSSI_DELTA;
         jpp[0].jp_Len = 2;
-        jpp[0].jp_RSSIGain = 8;
+        jpp[0].jp_RSSIGain = 20;
         jpp[0].jp_Band = 1; // 1 - 5GHz, 2 - 2.4GHz, 3 - all, 0 - Auto select
 
         jpp[1].jp_Type = JOIN_PREF_RSSI;
@@ -1469,14 +1563,10 @@ static int Do_S2_CONFIGINTERFACE(struct IOSana2Req *io)
 
         PacketSetVar(sdio, "join_pref", jpp, sizeof(jpp));
 
-        if (sdio->s_Chip->c_ChipID == BRCM_CC_43430_CHIP_ID || sdio->s_Chip->c_ChipID == BRCM_CC_4345_CHIP_ID)
-        {
-            PacketCmdInt(sdio, 0x56, 0);
-        }
-        else
-        {
-            PacketCmdInt(sdio, 0x56, 2);
-        }
+        /* Anti-hang fix: disable WiFi power save, MPC, and SDIO save/restore sleep on all chips */
+        PacketCmdInt(sdio, 0x56, 0); /* BRCMF_C_SET_PM = PM_OFF */
+        PacketSetVarInt(sdio, "mpc", 0);
+        PacketSetVarInt(sdio, "bus:sr_enable", 0);
 
         PacketSetVarInt(sdio, "bus:txglom", 1);
         PacketSetVarInt(sdio, "bus:txglomalign", 4);
