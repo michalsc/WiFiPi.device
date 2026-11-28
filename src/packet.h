@@ -158,6 +158,7 @@ void StartPacketReceiver(struct SDIO *sdio);
 int PacketSetVar(struct SDIO *sdio, char *varName, const void *setBuffer, int setSize);
 int PacketSetVarInt(struct SDIO *sdio, char *varName, ULONG varValue);
 int PacketCmdInt(struct SDIO *sdio, ULONG cmd, ULONG cmdValue);
+int PacketCmdSet(struct SDIO *sdio, ULONG cmd, const void *buf, ULONG len);
 int PacketCmdIntGet(struct SDIO *sdio, ULONG cmd, ULONG *cmdValue);
 int PacketCmdGet(struct SDIO *sdio, ULONG cmd, ULONG *cmdValue);
 void PacketSetVarAsync(struct SDIO *sdio, char *varName, const void *setBuffer, int setSize);

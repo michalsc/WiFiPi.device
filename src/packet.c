@@ -334,12 +334,12 @@ int SetWPAVersion(struct SDIO *sdio, struct WiFiNetwork *network, ULONG wpa_vers
 
 
 #define PACKET_RECV_STACKSIZE   (65536 / sizeof(ULONG))
-#define PACKET_RECV_PRIORITY    5
+#define PACKET_RECV_PRIORITY    0
 
-#define PACKET_WAIT_DELAY_MIN   1000
-#define PACKET_WAIT_DELAY_MAX   100000
+#define PACKET_WAIT_DELAY_MIN   200
+#define PACKET_WAIT_DELAY_MAX   10000
 
-#define PACKET_INITIAL_FETCH_SIZE   16
+#define PACKET_INITIAL_FETCH_SIZE   128
 
 void PacketDump(struct SDIO *sdio, APTR data, char *src);
 
@@ -675,17 +675,17 @@ void ProcessEvent(struct SDIO *sdio, struct PacketEvent *pe)
             break;
 
         case BRCMF_E_LINK:
-            if (pe->e_Reason)
-            {
-                D(bug("[WiFi] E_LINK down\n"));
-                unit->wu_Flags &= ~IFF_CONNECTED;
-                ReportEvents(unit, S2EVENT_DISCONNECT);
-            }
-            else
+            if (pe->e_Flags & 1)
             {
                 D(bug("[WiFi] E_LINK up\n"));
                 unit->wu_Flags |= IFF_CONNECTED;
                 ReportEvents(unit, S2EVENT_CONNECT);
+            }
+            else
+            {
+                D(bug("[WiFi] E_LINK down\n"));
+                unit->wu_Flags &= ~IFF_CONNECTED;
+                ReportEvents(unit, S2EVENT_DISCONNECT);
             }
             break;
 
@@ -825,9 +825,7 @@ void PacketReceiver(struct SDIO *sdio, struct Task *caller)
 
     _NewList(&ctrlWaitList);
 
-    /* Sender port is signal-free */
-    FreeSignal(sender->mp_SigBit);
-    sender->mp_Flags = PA_IGNORE;
+    /* Keep sender MsgPort signaled so outgoing TX wakes PacketReceiver immediately */
 
     D(bug("[WiFi.RECV] Packet receiver task\n"));
     D(bug("[WiFi.RECV] SDIO=%08lx, Caller task=%08lx\n", (ULONG)sdio, (ULONG)caller));
@@ -881,15 +879,18 @@ void PacketReceiver(struct SDIO *sdio, struct Task *caller)
 
     for (int i=0; i < PACKET_INITIAL_FETCH_SIZE; i++) buffer[i] = 0;
 
+    ULONG txCreditStall = 0;
+
     // Loop forever
     while(1)
     {
         UBYTE gotTransfer = 0;
         UBYTE sendTransfer = 0;
 
-        ULONG sigSet = Wait(SIGBREAKF_CTRL_C | 
+        ULONG sigSet = Wait(SIGBREAKF_CTRL_C |
                             (1 << port->mp_SigBit) |
-                            (1 << ctrl->mp_SigBit));
+                            (1 << ctrl->mp_SigBit) |
+                            (1 << sender->mp_SigBit));
        
         // Signal from control message port?
         if (sigSet & (1 << ctrl->mp_SigBit))
@@ -920,6 +921,8 @@ void PacketReceiver(struct SDIO *sdio, struct Task *caller)
             /* Make sure we have place in TX */
             if (maxCount)
             {
+                txCreditStall = 0;
+
                 // Drain outgoing packet requests
                 while (msg = (struct IOSana2Req *)GetMsg(sender))
                 {
@@ -975,6 +978,24 @@ void PacketReceiver(struct SDIO *sdio, struct Task *caller)
                     */
                 }
             }
+            else if (sender->mp_MsgList.lh_Head->ln_Succ != NULL)
+            {
+                /*
+                 * Anti-hang watchdog: TX queue has pending frames but s_MaxTXSeq == s_TXSeq.
+                 * Keep polling at PACKET_WAIT_DELAY_MIN for RX credit updates, and if credits
+                 * stay stuck at 0, re-assert KSO/HT clock and grant one recovery credit.
+                 */
+                sendTransfer = TRUE;
+                if (++txCreditStall >= 50)
+                {
+                    UBYTE clk = sdio->ReadByte(SD_FUNC_BAK, SBSDIO_FUNC1_CHIPCLKCSR, sdio);
+                    sdio->WriteByte(SD_FUNC_BAK, SBSDIO_FUNC1_CHIPCLKCSR, clk | 0x10, sdio);
+                    sdio->WriteByte(SD_FUNC_BAK, 0x1001F, 0x01, sdio);
+                    sdio->s_MaxTXSeq = (UBYTE)(sdio->s_TXSeq + 1);
+                    txCreditStall = 0;
+                    D(bug("[WiFi] TX credit watchdog recovery (seq=%ld)\n", (ULONG)sdio->s_TXSeq));
+                }
+            }
         }
 
         /* If no scan request is in progress start another one (if needed) */
@@ -987,63 +1008,43 @@ void PacketReceiver(struct SDIO *sdio, struct Task *caller)
             }
         }
 
-        // Signal from timer.device or from control message port?
-        // Both are great occasions to test if some data is pending
-        if (sigSet & ((1 << port->mp_SigBit) | (1 << ctrl->mp_SigBit)))
+        // Poll & burst-drain RX on timer, control port, or when TX credits run low (< 8).
+        // Skip redundant AbortIO/RecvPKT/SendIO on pure TX wakeups while credits are plentiful!
+        UBYTE txAvail = (UBYTE)(sdio->s_MaxTXSeq - sdio->s_TXSeq);
+        if ((sigSet & ((1 << port->mp_SigBit) | (1 << ctrl->mp_SigBit))) ||
+            ((sigSet & (1 << sender->mp_SigBit)) && (txAvail < 8 || waitDelay > PACKET_WAIT_DELAY_MIN)))
         {
-            if (sigSet & (1 << ctrl->mp_SigBit))
+            if (sigSet & ((1 << ctrl->mp_SigBit) | (1 << sender->mp_SigBit)))
             {
-                AbortIO(&tr->tr_node);
-                WaitIO(&tr->tr_node);
-            }
-
-            sdio->RecvPKT(buffer, PACKET_INITIAL_FETCH_SIZE, sdio);
-
-            /* Update gotTransfer flag if it wasn't set already */
-            gotTransfer = LE16(pkt->p_Length) != 0;
-
-            if (sigSet & (1 << port->mp_SigBit))
-            {
-                // Check if IO really completed. If yes, remove it from the queue
-                if (CheckIO(&tr->tr_node))
+                if (!(sigSet & (1 << port->mp_SigBit)))
+                {
+                    AbortIO(&tr->tr_node);
+                    WaitIO(&tr->tr_node);
+                }
+                else if (CheckIO(&tr->tr_node))
                 {
                     WaitIO(&tr->tr_node);
                 }
-            
-                if (gotTransfer || sendTransfer)
-                {
-                    waitDelay = PACKET_WAIT_DELAY_MIN;
-                }
-                else
-                {
-                    if (waitDelayTimeout)
-                    {
-                        waitDelayTimeout--;
-                    } 
-                    else if (waitDelay < PACKET_WAIT_DELAY_MAX)
-                    {
-                        waitDelay <<= 2;
-                        if (waitDelay > PACKET_WAIT_DELAY_MAX) waitDelay = PACKET_WAIT_DELAY_MAX;
-                        waitDelayTimeout = PACKET_WAIT_DELAY_MAX / waitDelay;
-                    }
-                }
-
-                // Fire new IORequest
-                tr->tr_node.io_Command = TR_ADDREQUEST;
-                tr->tr_time.tv_sec = waitDelay / 1000000;
-                tr->tr_time.tv_micro = waitDelay % 1000000;
-                SendIO(&tr->tr_node);
+            }
+            else if (CheckIO(&tr->tr_node))
+            {
+                WaitIO(&tr->tr_node);
             }
 
-            if (gotTransfer)
+            /* Drain up to 16 RX frames in a burst before sleeping again */
+            for (int rxBurst = 0; rxBurst < 16; rxBurst++)
             {
+                sdio->RecvPKT(buffer, PACKET_INITIAL_FETCH_SIZE, sdio);
+
                 UWORD pktLen = LE16(pkt->p_Length);
+                if (pktLen == 0)
+                    break;
+
+                gotTransfer = 1;
                 UWORD pktChk = LE16(pkt->c_ChkSum);
-                
+
                 if ((pktChk | pktLen) == 0xffff)
                 {
-                    // Until now we have fetched PACKET_INITIAL_FETCH_SIZE bytes only. If packet length is larger, fetch 
-                    // the rest now
                     if (pktLen > PACKET_INITIAL_FETCH_SIZE)
                     {
                         sdio->RecvPKT(&buffer[PACKET_INITIAL_FETCH_SIZE], pktLen - PACKET_INITIAL_FETCH_SIZE, sdio);
@@ -1087,23 +1088,38 @@ void PacketReceiver(struct SDIO *sdio, struct Task *caller)
                     {
                         ProcessPacket(sdio, pkt);
                     }
-
-                    // Mark that we have the transfer, we will wait for next one a bit shorter
-                    gotTransfer = 1;
                 }
                 else
                 {
-                    D(bug("[WiFi.RECV] Garbage received. Data:\n"));
-                    for (int i=0; i < 256; i++)
-                    {
-                        if (i % 16 == 0)
-                            bug("[WiFi]  ");
-                        bug(" %02lx", buffer[i]);
-                        if (i % 16 == 15)
-                            bug("\n");
-                    }
+                    D(bug("[WiFi.RECV] Garbage received (len=%04lx chk=%04lx)\n", (ULONG)pktLen, (ULONG)pktChk));
+                    break;
                 }
             }
+
+            if (gotTransfer || sendTransfer || (sigSet & ((1 << ctrl->mp_SigBit) | (1 << sender->mp_SigBit))))
+            {
+                waitDelay = PACKET_WAIT_DELAY_MIN;
+                waitDelayTimeout = PACKET_WAIT_DELAY_MAX / waitDelay;
+            }
+            else
+            {
+                if (waitDelayTimeout)
+                {
+                    waitDelayTimeout--;
+                }
+                else if (waitDelay < PACKET_WAIT_DELAY_MAX)
+                {
+                    waitDelay <<= 2;
+                    if (waitDelay > PACKET_WAIT_DELAY_MAX) waitDelay = PACKET_WAIT_DELAY_MAX;
+                    waitDelayTimeout = PACKET_WAIT_DELAY_MAX / waitDelay;
+                }
+            }
+
+            // Fire new IORequest
+            tr->tr_node.io_Command = TR_ADDREQUEST;
+            tr->tr_time.tv_sec = waitDelay / 1000000;
+            tr->tr_time.tv_micro = waitDelay % 1000000;
+            SendIO(&tr->tr_node);
         }
 
         // Shutdown signal?
@@ -1122,6 +1138,7 @@ void PacketReceiver(struct SDIO *sdio, struct Task *caller)
     DeleteIORequest(&tr->tr_node);
     DeleteMsgPort(port);
     DeleteMsgPort(ctrl);
+    DeleteMsgPort(sender);
     sdio->s_ReceiverTask = NULL;
 }
 
@@ -1947,6 +1964,77 @@ int PacketCmdInt(struct SDIO *sdio, ULONG cmd, ULONG cmdValue)
     {
         error_code = LE32(c->c_Status);
         D(bug("[WiFi] PacketCmdInt ended with error. Code: %s", (ULONG)brcmf_fil_errstr[-error_code]));
+    }
+
+    FreePooled(WiFiBase->w_MemPool, mpkt, totalLen);
+    DeleteMsgPort(port);
+
+    return error_code;
+}
+
+int PacketCmdSet(struct SDIO *sdio, ULONG cmd, const void *buf, ULONG len)
+{
+    struct ExecBase *SysBase = sdio->s_SysBase;
+    struct WiFiBase *WiFiBase = sdio->s_WiFiBase;
+    UBYTE *pkt;
+    struct MsgPort *port = CreateMsgPort();
+    struct PacketMessage *mpkt;
+    ULONG padLen = (len + 3) & ~3;
+    ULONG totalLen = sizeof(struct Packet) + sizeof(struct PacketCmd) + sizeof(struct PacketMessage) + padLen;
+    ULONG error_code = 0;
+
+    if (sdio->s_GlomEnabled)
+        totalLen += 8;
+
+    mpkt = AllocPooledClear(WiFiBase->w_MemPool, totalLen);
+    pkt = (APTR)&mpkt->pm_PacketHeader[0];
+
+    mpkt->pm_Message.mn_ReplyPort = port;
+    mpkt->pm_Message.mn_Length = totalLen;
+
+    struct PacketHeaderHW *hw = (APTR)&pkt[0];
+    struct GlomHeader *gl = (APTR)&pkt[4];
+    struct PacketHeaderSW *sw = sdio->s_GlomEnabled ? (APTR)&pkt[12] : (APTR)&pkt[4];
+    struct PacketCmd *c = sdio->s_GlomEnabled ? (APTR)&pkt[20] : (APTR)&pkt[12];
+
+    mpkt->pm_PacketData = c;
+
+    UWORD totLen = sizeof(struct Packet) + sizeof(struct PacketCmd) + padLen;
+
+    if (sdio->s_GlomEnabled)
+    {
+        totLen += 8;
+        gl->gh_Length = LE16(totLen - sizeof(struct PacketHeaderHW));
+        gl->gh_ReservedB = 0;
+        gl->gh_LastItem = 1;
+        gl->gh_ReservedW = 0;
+        gl->gh_TailPad = LE16((-totLen) & 3);
+    }
+
+    hw->ph_Length = LE16(totLen);
+    hw->ph_ChkSum = ~hw->ph_Length;
+    sw->c_DataOffset = sizeof(struct Packet);
+    if (sdio->s_GlomEnabled) sw->c_DataOffset += sizeof(struct GlomHeader);
+    sw->c_FlowControl = 0;
+    sw->c_Seq = sdio->s_TXSeq++;
+
+    c->c_Command = LE32(cmd);
+    c->c_Length = LE32(len);
+    c->c_Flags = LE16(BCDC_DCMD_SET);
+    c->c_ID = LE16(++(sdio->s_CmdID));
+    c->c_Status = 0;
+
+    if (buf && len)
+        CopyMem((APTR)buf, (UBYTE *)c + sizeof(struct PacketCmd), len);
+
+    PutMsg(sdio->s_ReceiverPort, &mpkt->pm_Message);
+    WaitPort(port);
+    GetMsg(port);
+
+    if (c->c_Flags & LE16(BCDC_DCMD_ERROR))
+    {
+        error_code = LE32(c->c_Status);
+        D(bug("[WiFi] PacketCmdSet(%ld) ended with error %ld\n", cmd, error_code));
     }
 
     FreePooled(WiFiBase->w_MemPool, mpkt, totalLen);
