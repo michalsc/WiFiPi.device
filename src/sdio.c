@@ -17,12 +17,37 @@
 #define D(x) x
 
 #define TIMEOUT_WAIT(check_func, tout) \
-    do { ULONG cnt = (tout) / 10; if (cnt == 0) cnt = 1; while(cnt != 0) { if (check_func) break; \
-    cnt = cnt - 1; delay_us(10, sdio->s_WiFiBase); }  } while(0)
+    do { \
+        if (sdio->s_WiFiBase && sdio->s_WiFiBase->w_IsPi5) { \
+            ULONG cnt = (tout) * 40UL; if (cnt == 0) cnt = 40UL; \
+            while (cnt--) { if (check_func) break; } \
+        } else { \
+            ULONG cnt = (tout) / 10; if (cnt == 0) cnt = 1; \
+            while (cnt != 0) { if (check_func) break; cnt = cnt - 1; delay_us(10, sdio->s_WiFiBase); } \
+        } \
+    } while(0)
+
+static void sdio_reset_dat(struct SDIO *sdio)
+{
+    ULONG c1 = rd32(sdio->s_SDIO, EMMC_CONTROL1);
+    wr32(sdio->s_SDIO, EMMC_CONTROL1, c1 | (1UL << 26)); /* SRST_DAT */
+    ULONG guard = 100000UL;
+    while ((rd32(sdio->s_SDIO, EMMC_CONTROL1) & (1UL << 26)) && --guard) {}
+    wr32(sdio->s_SDIO, EMMC_INTERRUPT, 0xffff00ffUL);
+}
 
 void delay_us(ULONG us, struct WiFiBase *WiFiBase)
 {
-    (void)WiFiBase;
+    if (WiFiBase && WiFiBase->w_IsPi5) {
+        volatile ULONG *sdio_stat = (volatile ULONG *)((ULONG)WiFiBase->w_SDIOBase + EMMC_STATUS);
+        /* Each Device-nGnRE read to BCM2712 SDIO2 via Emu68 takes ~250 ns (~4 reads/us) */
+        ULONG loops = us * 4UL;
+        if (loops == 0) loops = 4UL;
+        while (loops--) {
+            (void)*sdio_stat;
+        }
+        return;
+    }
     ULONG timer = LE32(*(volatile ULONG*)0xf2003004);
     ULONG end = timer + us;
 
@@ -35,8 +60,22 @@ void delay_us(ULONG us, struct WiFiBase *WiFiBase)
 // Set the clock dividers to generate a target value
 ULONG get_clock_divider(ULONG base_clock, ULONG target_rate)
 {
+    if (base_clock == 200000000UL) {
+        if (target_rate >= 50000000UL)
+            return (2UL << 8);   /* 200 MHz / (2 * 2) = 50.0 MHz */
+        if (target_rate >= 25000000UL)
+            return (4UL << 8);   /* 200 MHz / (2 * 4) = 25.0 MHz */
+        return (250UL << 8);     /* 200 MHz / (2 * 250) = 400 kHz */
+    }
+    if (base_clock == 54000000UL) {
+        if (target_rate >= 50000000UL)
+            return 0UL;        /* 54 MHz / 1 = 54 MHz (SDIO High-Speed) */
+        if (target_rate >= 25000000UL)
+            return (1UL << 8); /* 54 MHz / (2 * 1) = 27 MHz */
+    }
+
     ULONG targetted_divisor = 0;
-    if(target_rate > base_clock)
+    if(target_rate >= base_clock)
     {
         targetted_divisor = 1;
     }
@@ -44,7 +83,7 @@ ULONG get_clock_divider(ULONG base_clock, ULONG target_rate)
     {
         targetted_divisor = base_clock / target_rate;
         ULONG mod = base_clock % target_rate;
-        if(mod) {
+        if(mod && targetted_divisor > 1) {
             targetted_divisor--;
         }
     }
@@ -75,7 +114,7 @@ ULONG get_clock_divider(ULONG base_clock, ULONG target_rate)
     }
 
     if(divisor == -1)
-        divisor = 31;
+        divisor = 1;
     if(divisor >= 32)
         divisor = 31;
 
@@ -132,12 +171,10 @@ void cmd_int(ULONG cmd, ULONG arg, ULONG timeout, struct SDIO *sdio)
     while(rd32(sdio->s_SDIO, EMMC_STATUS) & 0x1)
         delay_us(10, sdio->s_WiFiBase);
 
-    // Is the command with busy?
-    if((cmd & SD_CMD_RSPNS_TYPE_MASK) == SD_CMD_RSPNS_TYPE_48B)
+    // Wait for the data line to be free before any command using DAT (R1b or ISDATA/CMD53)
+    if(((cmd & SD_CMD_RSPNS_TYPE_MASK) == SD_CMD_RSPNS_TYPE_48B) || (cmd & SD_CMD_ISDATA))
     {
-        // With busy
-
-        // Is is an abort command?
+        // With busy or data transfer
         if((cmd & SD_CMD_TYPE_MASK) != SD_CMD_TYPE_ABORT)
         {
             // Not an abort command
@@ -148,7 +185,32 @@ void cmd_int(ULONG cmd, ULONG arg, ULONG timeout, struct SDIO *sdio)
         }
     }
 
-    ULONG blksizecnt = sdio->s_BlockSize | (sdio->s_BlocksToTransfer << 16);
+    int use_dma = 0;
+    ULONG xfer_len = sdio->s_BlockSize * sdio->s_BlocksToTransfer;
+    ULONG dma_len = xfer_len;
+    APTR dma_phys = NULL;
+
+    if (sdio->s_WiFiBase && sdio->s_WiFiBase->w_IsPi5 &&
+        (cmd & SD_CMD_ISDATA) && sdio->s_Buffer &&
+        xfer_len >= 512UL &&
+        (((ULONG)sdio->s_Buffer & 3UL) == 0) &&
+        ((ULONG)sdio->s_Buffer >= 0x01000000UL) &&
+        ((ULONG)sdio->s_Buffer + xfer_len <= 0x27400000UL))
+    {
+        dma_phys = CachePreDMA(sdio->s_Buffer, &dma_len, 0);
+        if (dma_len >= xfer_len)
+        {
+            use_dma = 1;
+            wr32(sdio->s_SDIO, EMMC_ARG2, (ULONG)dma_phys);
+            cmd |= SD_CMD_DMA;
+        }
+        else
+        {
+            CachePostDMA(sdio->s_Buffer, &dma_len, 0);
+        }
+    }
+
+    ULONG blksizecnt = sdio->s_BlockSize | (use_dma ? (7UL << 12) : 0UL) | (sdio->s_BlocksToTransfer << 16);
 
     wr32(sdio->s_SDIO, EMMC_BLKSIZECNT, blksizecnt);
 
@@ -172,7 +234,7 @@ void cmd_int(ULONG cmd, ULONG arg, ULONG timeout, struct SDIO *sdio)
     if((irpts & 0xffff0001) != 0x1)
     {
         D(bug("[WiFI] error occured whilst waiting for command complete interrupt (%08lx), status: %08lx\n", irpts, rd32(sdio->s_SDIO, EMMC_STATUS)));
-
+        if (use_dma) CachePostDMA(sdio->s_Buffer, &dma_len, 0);
         sdio->s_LastError = irpts & 0xffff0000;
         sdio->s_LastInterrupt = irpts;
         return;
@@ -197,9 +259,49 @@ void cmd_int(ULONG cmd, ULONG arg, ULONG timeout, struct SDIO *sdio)
             break;
     }
 
-    // If with data, wait for the appropriate interrupt
-    if(cmd & SD_CMD_ISDATA)
+    // If with data, wait for SDMA completion or transfer via PIO
+    if (cmd & SD_CMD_ISDATA)
     {
+        if (use_dma)
+        {
+            for (;;)
+            {
+                TIMEOUT_WAIT((rd32(sdio->s_SDIO, EMMC_INTERRUPT) & 0x800a), timeout);
+                irpts = rd32(sdio->s_SDIO, EMMC_INTERRUPT);
+                if (irpts & 0xffff8000)
+                {
+                    wr32(sdio->s_SDIO, EMMC_INTERRUPT, 0xffff000a);
+                    CachePostDMA(sdio->s_Buffer, &dma_len, 0);
+                    D(bug("[WiFi] SDMA error (%08lx)\n", irpts));
+                    sdio->s_LastError = irpts & 0xffff0000;
+                    sdio->s_LastInterrupt = irpts;
+                    sdio_reset_dat(sdio);
+                    return;
+                }
+                if (irpts & SD_TRANSFER_COMPLETE)
+                {
+                    wr32(sdio->s_SDIO, EMMC_INTERRUPT, 0xffff000a);
+                    CachePostDMA(sdio->s_Buffer, &dma_len, 0);
+                    sdio->s_LastCMDSuccess = 1;
+                    return;
+                }
+                if (irpts & SD_DMA_INTERRUPT)
+                {
+                    /* Crossed 512 KiB SDMA boundary: reload next address and continue */
+                    wr32(sdio->s_SDIO, EMMC_INTERRUPT, SD_DMA_INTERRUPT);
+                    wr32(sdio->s_SDIO, EMMC_ARG2, rd32(sdio->s_SDIO, EMMC_ARG2));
+                    continue;
+                }
+                /* Timeout */
+                CachePostDMA(sdio->s_Buffer, &dma_len, 0);
+                D(bug("[WiFi] SDMA timeout (%08lx)\n", irpts));
+                sdio->s_LastError = 0;
+                sdio->s_LastInterrupt = irpts;
+                sdio_reset_dat(sdio);
+                return;
+            }
+        }
+
         ULONG wr_irpt;
         int is_write = 0;
         if(cmd & SD_CMD_DAT_DIR_CH)
@@ -221,27 +323,30 @@ void cmd_int(ULONG cmd, ULONG arg, ULONG timeout, struct SDIO *sdio)
 
             if((irpts & (0xffff0000 | wr_irpt)) != wr_irpt)
             {
-                D(bug("[WiFi] error occured whilst waiting for data ready interrupt (%08lx)\n", irpts));
+                D(bug("[WiFi] data-rdy err irpt=%08lx r5=%08lx st=%08lx\n",
+                      irpts, sdio->s_Res0, rd32(sdio->s_SDIO, EMMC_STATUS)));
 
                 sdio->s_LastError = irpts & 0xffff0000;
                 sdio->s_LastInterrupt = irpts;
+                sdio_reset_dat(sdio);
                 return;
             }
 
             // Transfer the block
+            volatile ULONG *data_reg = (volatile ULONG *)((ULONG)sdio->s_SDIO + EMMC_DATA);
             if (is_write)
             {
                 const ULONG word_count = sdio->s_BlockSize / 4;
                 ULONG cnt = (word_count + 7) / 8;
                 switch (word_count % 8) {
-                    case 0: do {    *(volatile ULONG *)((ULONG)sdio->s_SDIO + EMMC_DATA) = *cur_buf_addr++;
-                    case 7:         *(volatile ULONG *)((ULONG)sdio->s_SDIO + EMMC_DATA) = *cur_buf_addr++;
-                    case 6:         *(volatile ULONG *)((ULONG)sdio->s_SDIO + EMMC_DATA) = *cur_buf_addr++;
-                    case 5:         *(volatile ULONG *)((ULONG)sdio->s_SDIO + EMMC_DATA) = *cur_buf_addr++;
-                    case 4:         *(volatile ULONG *)((ULONG)sdio->s_SDIO + EMMC_DATA) = *cur_buf_addr++;
-                    case 3:         *(volatile ULONG *)((ULONG)sdio->s_SDIO + EMMC_DATA) = *cur_buf_addr++;
-                    case 2:         *(volatile ULONG *)((ULONG)sdio->s_SDIO + EMMC_DATA) = *cur_buf_addr++;
-                    case 1:         *(volatile ULONG *)((ULONG)sdio->s_SDIO + EMMC_DATA) = *cur_buf_addr++;
+                    case 0: do {    *data_reg = *cur_buf_addr++;
+                    case 7:         *data_reg = *cur_buf_addr++;
+                    case 6:         *data_reg = *cur_buf_addr++;
+                    case 5:         *data_reg = *cur_buf_addr++;
+                    case 4:         *data_reg = *cur_buf_addr++;
+                    case 3:         *data_reg = *cur_buf_addr++;
+                    case 2:         *data_reg = *cur_buf_addr++;
+                    case 1:         *data_reg = *cur_buf_addr++;
                     } while (--cnt > 0);
                 }
             }
@@ -250,14 +355,14 @@ void cmd_int(ULONG cmd, ULONG arg, ULONG timeout, struct SDIO *sdio)
                 const ULONG word_count = sdio->s_BlockSize / 4;
                 ULONG cnt = (word_count + 7) / 8;
                 switch (word_count % 8) {
-                    case 0: do {    *cur_buf_addr++ = *(volatile ULONG *)((ULONG)sdio->s_SDIO + EMMC_DATA);
-                    case 7:         *cur_buf_addr++ = *(volatile ULONG *)((ULONG)sdio->s_SDIO + EMMC_DATA);
-                    case 6:         *cur_buf_addr++ = *(volatile ULONG *)((ULONG)sdio->s_SDIO + EMMC_DATA);
-                    case 5:         *cur_buf_addr++ = *(volatile ULONG *)((ULONG)sdio->s_SDIO + EMMC_DATA);
-                    case 4:         *cur_buf_addr++ = *(volatile ULONG *)((ULONG)sdio->s_SDIO + EMMC_DATA);
-                    case 3:         *cur_buf_addr++ = *(volatile ULONG *)((ULONG)sdio->s_SDIO + EMMC_DATA);
-                    case 2:         *cur_buf_addr++ = *(volatile ULONG *)((ULONG)sdio->s_SDIO + EMMC_DATA);
-                    case 1:         *cur_buf_addr++ = *(volatile ULONG *)((ULONG)sdio->s_SDIO + EMMC_DATA);
+                    case 0: do {    *cur_buf_addr++ = *data_reg;
+                    case 7:         *cur_buf_addr++ = *data_reg;
+                    case 6:         *cur_buf_addr++ = *data_reg;
+                    case 5:         *cur_buf_addr++ = *data_reg;
+                    case 4:         *cur_buf_addr++ = *data_reg;
+                    case 3:         *cur_buf_addr++ = *data_reg;
+                    case 2:         *cur_buf_addr++ = *data_reg;
+                    case 1:         *cur_buf_addr++ = *data_reg;
                     } while (--cnt > 0);
                 }
             }
@@ -284,6 +389,7 @@ void cmd_int(ULONG cmd, ULONG arg, ULONG timeout, struct SDIO *sdio)
                 D(bug("[WiFi] error occured whilst waiting for transfer complete interrupt (%08lx)\n", irpts));
                 sdio->s_LastError = irpts & 0xffff0000;
                 sdio->s_LastInterrupt = irpts;
+                sdio_reset_dat(sdio);
                 return;
             }
             wr32(sdio->s_SDIO, EMMC_INTERRUPT, 0xffff0002);
@@ -619,13 +725,21 @@ static int brcmf_sdio_htclk(struct SDIO *sdio, UBYTE on, UBYTE pendingOK)
         }
 
         /* Otherwise, wait here (polling) for HT Avail */
-        timeout = LE32(*(volatile ULONG*)0xf2003004) + PMU_MAX_TRANSITION_DLY * 10;
-        while (!SBSDIO_CLKAV(clkctl, sdio->s_ALPOnly)) {
-            clkctl = sdio->ReadByte(SD_FUNC_BAK, SBSDIO_FUNC1_CHIPCLKCSR, sdio);
-            if (timeout <= LE32(*(volatile ULONG*)0xf2003004))
-                break;
-            delay_us(10000, sdio->s_WiFiBase);
-            bug("[WiFi] Waiting...\n");
+        if (sdio->s_WiFiBase && sdio->s_WiFiBase->w_IsPi5) {
+            ULONG tries = 500;
+            while (!SBSDIO_CLKAV(clkctl, sdio->s_ALPOnly) && tries--) {
+                clkctl = sdio->ReadByte(SD_FUNC_BAK, SBSDIO_FUNC1_CHIPCLKCSR, sdio);
+                delay_us(10000, sdio->s_WiFiBase);
+            }
+        } else {
+            timeout = LE32(*(volatile ULONG*)0xf2003004) + PMU_MAX_TRANSITION_DLY * 10;
+            while (!SBSDIO_CLKAV(clkctl, sdio->s_ALPOnly)) {
+                clkctl = sdio->ReadByte(SD_FUNC_BAK, SBSDIO_FUNC1_CHIPCLKCSR, sdio);
+                if (timeout <= LE32(*(volatile ULONG*)0xf2003004))
+                    break;
+                delay_us(10000, sdio->s_WiFiBase);
+                bug("[WiFi] Waiting...\n");
+            }
         }
 
         if (sdio->IsError(sdio)) {
@@ -728,6 +842,23 @@ void sdio_sendpkt(UBYTE *pkt, ULONG length, struct SDIO *sdio)
     length = (length + 3) & ~3;
 
     S_LOCK(sdio);
+
+    /*
+     * On Pi 5 (SDMA), CYW43455 F2 ignores trailing padding past SDPCM ph_Length.
+     * Rounding >512-byte TX bursts up to a 512-byte block multiple eliminates the
+     * second byte-mode remainder CMD53 completely!
+     */
+    if (sdio->s_WiFiBase && sdio->s_WiFiBase->w_IsPi5 && length > 512)
+    {
+        ULONG block_count = (length + 511) / 512;
+        sdio->s_Buffer = pkt;
+        sdio->s_BlockSize = 512;
+        sdio->s_BlocksToTransfer = block_count;
+        cmd(IO_RW_EXTENDED | SD_DATA_WRITE | SD_CMD_MULTI_BLOCK | SD_CMD_BLKCNT_EN, 0x80000000 |
+            ((SD_FUNC_RAD & 7) << 28) | (1 << 27) | (block_count & 0x1ff) | (0 << 26), 5000000, sdio);
+        S_UNLOCK(sdio);
+        return;
+    }
 
     ULONG block_count = length / 512;
     ULONG reminder = length % 512;
@@ -864,6 +995,8 @@ struct SDIO *sdio_init(struct WiFiBase *WiFiBase)
     TIMEOUT_WAIT((rd32(WiFiBase->w_SDIOBase, EMMC_CONTROL1) & (0x7 << 24)) == 0, 1000000);
     if((rd32(WiFiBase->w_SDIOBase, EMMC_CONTROL1) & (7 << 24)) != 0)
     {
+        WiFiBase->w_DiagStep = 1;
+        WiFiBase->w_DiagVal = rd32(WiFiBase->w_SDIOBase, EMMC_CONTROL1);
         D(bug("[WiFi]   controller did not reset properly\n"));
         FreePooled(WiFiBase->w_MemPool, sdio, sizeof(struct SDIO));
         return NULL;
@@ -874,21 +1007,49 @@ struct SDIO *sdio_init(struct WiFiBase *WiFiBase)
             rd32(WiFiBase->w_SDIOBase, EMMC_CONTROL1),
             rd32(WiFiBase->w_SDIOBase, EMMC_CONTROL2)));
 
-    TIMEOUT_WAIT(rd32(WiFiBase->w_SDIOBase, EMMC_STATUS) & (1 << 16), 500000);
-    ULONG status_reg = rd32(WiFiBase->w_SDIOBase, EMMC_STATUS);
-    if((status_reg & (1 << 16)) == 0)
-    {
-        D(bug("[WiFi]   no SDIO connected?\n"));
-        FreePooled(WiFiBase->w_MemPool, sdio, sizeof(struct SDIO));
-        return NULL;
-    }
+    if (WiFiBase->w_IsPi5) {
+        /*
+         * Exact rsta2/circle Pi 5 (BCM2712) SDIO2 init sequence:
+         * 1. Ensure WL_ON (GIO bank 0 bit 28 @ 0xF2508500) is push-pull output HIGH
+         * 2. Reset data circuit (Srstdata) and clear CONTROL1
+         * 3. Enable 3.3V SD Bus Power VDD1 in CONTROL0 (0x0F << 8)
+         */
+        APTR gio = (APTR)0xF2508500UL;
+        wr32(gio, 0x00, rd32(gio, 0x00) & ~(1UL << 28)); /* GIO_ODEN = push-pull */
+        wr32(gio, 0x08, rd32(gio, 0x08) & ~(1UL << 28)); /* GIO_IODIR = output */
+        /* Always hard-reset CYW43455 via WL_ON so Avail FLUSH / Amiga warm reboot always works */
+        wr32(gio, 0x04, rd32(gio, 0x04) & ~(1UL << 28)); /* WL_ON = LOW */
+        delay_us(25000, WiFiBase);
+        wr32(gio, 0x04, rd32(gio, 0x04) |  (1UL << 28)); /* WL_ON = HIGH */
+        delay_us(150000, WiFiBase);
 
-    D(bug("[WiFi]   status: %08lx\n", status_reg));
+        wr32(WiFiBase->w_SDIOBase, 0x444, 0); /* Ensure SDIO_CFG_SD_PIN_SEL = 0 (verified live on Pi 5!) */
+        wr32(WiFiBase->w_SDIOBase, EMMC_CONTROL1, (1UL << 26)); /* Srstdata */
+        delay_us(10000, WiFiBase);
+        wr32(WiFiBase->w_SDIOBase, EMMC_CONTROL1, 0);
+
+        /* Enable SD Bus Power VDD1 at 3.3V */
+        wr32(WiFiBase->w_SDIOBase, EMMC_CONTROL0, rd32(WiFiBase->w_SDIOBase, EMMC_CONTROL0) | 0x00000F00UL);
+        delay_us(2000, WiFiBase);
+    } else {
+        TIMEOUT_WAIT(rd32(WiFiBase->w_SDIOBase, EMMC_STATUS) & (1 << 16), 500000);
+        ULONG status_reg = rd32(WiFiBase->w_SDIOBase, EMMC_STATUS);
+        if((status_reg & (1 << 16)) == 0)
+        {
+            WiFiBase->w_DiagStep = 2;
+            WiFiBase->w_DiagVal = status_reg;
+            D(bug("[WiFi]   no SDIO connected?\n"));
+            FreePooled(WiFiBase->w_MemPool, sdio, sizeof(struct SDIO));
+            return NULL;
+        }
+        D(bug("[WiFi]   status: %08lx\n", status_reg));
+    }
 
     // Clear control2
     wr32(WiFiBase->w_SDIOBase, EMMC_CONTROL2, 0);
 
     control1 = rd32(WiFiBase->w_SDIOBase, EMMC_CONTROL1);
+    control1 &= ~0xFFE0UL;
     control1 |= 1;      // enable clock
 
     // Set to identification frequency (400 kHz)
@@ -896,11 +1057,13 @@ struct SDIO *sdio_init(struct WiFiBase *WiFiBase)
 
     control1 |= f_id;
 
-    control1 |= (7 << 16);		// data timeout = TMCLK * 2^10
+    control1 |= (WiFiBase->w_IsPi5 ? (0xE << 16) : (7 << 16)); // data timeout
     wr32(WiFiBase->w_SDIOBase, EMMC_CONTROL1, control1);
     TIMEOUT_WAIT((rd32(WiFiBase->w_SDIOBase, EMMC_CONTROL1) & 0x2), 1000000);
     if((rd32(WiFiBase->w_SDIOBase, EMMC_CONTROL1) & 0x2) == 0)
     {
+        WiFiBase->w_DiagStep = 3;
+        WiFiBase->w_DiagVal = rd32(WiFiBase->w_SDIOBase, EMMC_CONTROL1);
         D(bug("[WiFI]   controller's clock did not stabilise within 1 second\n"));
         FreePooled(WiFiBase->w_MemPool, sdio, sizeof(struct SDIO));
         return NULL;
@@ -939,88 +1102,90 @@ struct SDIO *sdio_init(struct WiFiBase *WiFiBase)
     cmd(GO_IDLE_STATE, 0, 500000, sdio);
     if(FAIL(sdio))
     {
+        WiFiBase->w_DiagStep = 4;
+        WiFiBase->w_DiagVal = sdio->s_LastInterrupt;
         D(bug("[WiFi] SDIO: no CMD0 response\n"));
         FreePooled(WiFiBase->w_MemPool, sdio, sizeof(struct SDIO));
         return NULL;
     }
 
-    // Send CMD8 to the card
-    // Voltage supplied = 0x1 = 2.7-3.6V (standard)
-    // Check pattern = 10101010b (as per PLSS 4.3.13) = 0xAA
+    if (!WiFiBase->w_IsPi5) {
+        // Send CMD8 to the card (skipped on Pi 5 pure-SDIO CYW43455)
+        cmd(SEND_IF_COND, 0x1aa, 500000, sdio);
 
-    cmd(SEND_IF_COND, 0x1aa, 500000, sdio);
-
-    if(CMD_TIMEOUT(sdio))
-    {
-        if(reset_cmd(sdio) == -1)
-        {
-            FreePooled(WiFiBase->w_MemPool, sdio, sizeof(struct SDIO));
-            return NULL;
-        }
-
-        wr32(WiFiBase->w_SDIOBase, EMMC_INTERRUPT, SD_ERR_MASK_CMD_TIMEOUT);
-    }
-    else if(FAIL(sdio))
-    {
-        D(bug("[WiFi] failure sending CMD8 (%08lx)\n", sdio->s_LastInterrupt));
-        FreePooled(WiFiBase->w_MemPool, sdio, sizeof(struct SDIO));
-        return NULL;
-    }
-    else
-    {
-        if(((sdio->s_Res0) & 0xfff) != 0x1aa)
-        {
-            D(bug("[WiFi] unusable card\n"));
-            D(bug("[WiFi] CMD8 response %08lx\n", sdio->s_Res0));
-            FreePooled(WiFiBase->w_MemPool, sdio, sizeof(struct SDIO));
-            return NULL;
-        }
-    }
-
-    // Here we are supposed to check the response to CMD5 (HCSS 3.6)
-    // It only returns if the card is a SDIO card
-    cmd(IO_SET_OP_COND, 0, 10000, sdio);
-    if(!TIMEOUT(sdio))
-    {
         if(CMD_TIMEOUT(sdio))
         {
             if(reset_cmd(sdio) == -1)
             {
+                WiFiBase->w_DiagStep = 5;
+                WiFiBase->w_DiagVal = sdio->s_LastInterrupt;
                 FreePooled(WiFiBase->w_MemPool, sdio, sizeof(struct SDIO));
                 return NULL;
             }
-            wr32(sdio->s_SDIO, EMMC_INTERRUPT, SD_ERR_MASK_CMD_TIMEOUT);
-            D(bug("[WiFi] Not a SDIO card - aborting\n"));
 
+            wr32(WiFiBase->w_SDIOBase, EMMC_INTERRUPT, SD_ERR_MASK_CMD_TIMEOUT);
+        }
+        else if(FAIL(sdio))
+        {
+            WiFiBase->w_DiagStep = 6;
+            WiFiBase->w_DiagVal = sdio->s_LastInterrupt;
+            D(bug("[WiFi] failure sending CMD8 (%08lx)\n", sdio->s_LastInterrupt));
             FreePooled(WiFiBase->w_MemPool, sdio, sizeof(struct SDIO));
             return NULL;
         }
         else
         {
-            D(bug("[WiFi] SDIO card detected - CMD5 response %08lx\n", sdio->s_Res0));
-        }
-    }
-
-    D(bug("[WiFi] Set host voltage to 3.3V\n"));
-    cmd(IO_SET_OP_COND, 0x00200000, 10000, sdio);
-    if(!TIMEOUT(sdio))
-    {
-        if(CMD_TIMEOUT(sdio))
-        {
-            if(reset_cmd(sdio) == -1)
+            if(((sdio->s_Res0) & 0xfff) != 0x1aa)
             {
+                WiFiBase->w_DiagStep = 7;
+                WiFiBase->w_DiagVal = sdio->s_Res0;
+                D(bug("[WiFi] unusable card\n"));
+                D(bug("[WiFi] CMD8 response %08lx\n", sdio->s_Res0));
                 FreePooled(WiFiBase->w_MemPool, sdio, sizeof(struct SDIO));
                 return NULL;
             }
+        }
+    }
+
+    // Here we are supposed to check the response to CMD5 (HCSS 3.6)
+    // It only returns if the card is a SDIO card
+    for (int c5try = 0; c5try < 5; c5try++) {
+        cmd(IO_SET_OP_COND, 0, 50000, sdio);
+        if (SUCCESS(sdio)) break;
+        if (CMD_TIMEOUT(sdio)) {
+            reset_cmd(sdio);
             wr32(sdio->s_SDIO, EMMC_INTERRUPT, SD_ERR_MASK_CMD_TIMEOUT);
         }
+        delay_us(10000, WiFiBase);
+    }
+    if(FAIL(sdio))
+    {
+        WiFiBase->w_DiagStep = 8;
+        WiFiBase->w_DiagVal = sdio->s_LastInterrupt;
+        D(bug("[WiFi] Not a SDIO card - aborting\n"));
+        FreePooled(WiFiBase->w_MemPool, sdio, sizeof(struct SDIO));
+        return NULL;
+    }
+    D(bug("[WiFi] SDIO card detected - CMD5 response %08lx\n", sdio->s_Res0));
+
+    D(bug("[WiFi] Set host voltage to 3.3V\n"));
+    for (int ocrTry = 0; ocrTry < 10; ocrTry++) {
+        cmd(IO_SET_OP_COND, 0x00200000UL, 50000, sdio);
+        if (SUCCESS(sdio) && (sdio->s_Res0 & (1UL << 31)))
+            break;
+        if (CMD_TIMEOUT(sdio)) {
+            reset_cmd(sdio);
+            wr32(sdio->s_SDIO, EMMC_INTERRUPT, SD_ERR_MASK_CMD_TIMEOUT);
+        }
+        delay_us(50000, WiFiBase);
     }
     D(bug("[WiFi] CMD5 response %08lx\n", sdio->s_Res0));
 
     /* The card is SDIO. Increase speed to standard 25MHz and obtain CID as well as RCA */
-    ULONG _clk = (SD_CLOCK_NORMAL + 50000) / 100000;
+    ULONG init_rate = WiFiBase->w_IsPi5 ? 25000000UL : SD_CLOCK_NORMAL;
+    ULONG _clk = (init_rate + 50000) / 100000;
     D(bug("[WiFi] Switching clock to %ld.%ldMHz\n", _clk / 10, _clk % 10));
-    switch_clock_rate(WiFiBase->w_SDIOClock, SD_CLOCK_NORMAL, WiFiBase);
+    switch_clock_rate(WiFiBase->w_SDIOClock, init_rate, WiFiBase);
 
     delay_us(10000, WiFiBase);
 
@@ -1028,6 +1193,8 @@ struct SDIO *sdio_init(struct WiFiBase *WiFiBase)
     cmd(SEND_RELATIVE_ADDR, 0, 500000, sdio);
     if(FAIL(sdio))
     {
+        WiFiBase->w_DiagStep = 10;
+        WiFiBase->w_DiagVal = sdio->s_LastInterrupt;
         D(bug("[WiFi] error sending SEND_RELATIVE_ADDR\n"));
         FreePooled(WiFiBase->w_MemPool, sdio, sizeof(struct SDIO));
         return NULL;
@@ -1052,6 +1219,39 @@ struct SDIO *sdio_init(struct WiFiBase *WiFiBase)
 
         /* Set 4bit width in CONTROL0 register */
         wr32(sdio->s_SDIO, EMMC_CONTROL0, 2 | rd32(sdio->s_SDIO, EMMC_CONTROL0));
+    }
+
+    if (WiFiBase->w_IsPi5)
+    {
+        UBYTE cccr13 = sdio_read_byte(SD_FUNC_CIA, 0x13, sdio);
+        UBYTE cccr14 = sdio_read_byte(SD_FUNC_CIA, 0x14, sdio);
+        D(bug("[WiFi] Pi 5 CCCR13=%02lx CCCR14=%02lx\n",
+              (ULONG)cccr13, (ULONG)cccr14));
+        if (cccr14 & 0x04)
+        {
+            /* Enable DDR50 (mmc-ddr-3_3v: BSS=4 -> 0x08 in CCCR 0x13, UHS_MODE=4 in CONTROL2, 50.0 MHz = 200MHz/4) */
+            sdio_write_byte(SD_FUNC_CIA, 0x13, (cccr13 & ~0x0E) | 0x08, sdio);
+            wr32(sdio->s_SDIO, EMMC_CONTROL0, rd32(sdio->s_SDIO, EMMC_CONTROL0) | (1UL << 2));
+            ULONG c2 = rd32(sdio->s_SDIO, EMMC_CONTROL2);
+            wr32(sdio->s_SDIO, EMMC_CONTROL2, (c2 & ~(7UL << 16)) | (4UL << 16)); /* DDR50 */
+            switch_clock_rate(WiFiBase->w_SDIOClock, 50000000UL, WiFiBase);
+            delay_us(2000, WiFiBase);
+            D(bug("[WiFi] Pi 5 SDIO2 DDR50 50 MHz enabled! CTRL0=%08lx CTRL1=%08lx CTRL2=%08lx\n",
+                  rd32(sdio->s_SDIO, EMMC_CONTROL0),
+                  rd32(sdio->s_SDIO, EMMC_CONTROL1),
+                  rd32(sdio->s_SDIO, EMMC_CONTROL2)));
+        }
+        else if (cccr13 & 0x01)
+        {
+            /* Fallback: 50.0 MHz High-Speed SDR (200 MHz / 4) */
+            sdio_write_byte(SD_FUNC_CIA, 0x13, (cccr13 & ~0x0E) | 0x02, sdio);
+            wr32(sdio->s_SDIO, EMMC_CONTROL0, rd32(sdio->s_SDIO, EMMC_CONTROL0) | (1UL << 2));
+            switch_clock_rate(WiFiBase->w_SDIOClock, 50000000UL, WiFiBase);
+            delay_us(2000, WiFiBase);
+            D(bug("[WiFi] Pi 5 SDIO2 High-Speed 50 MHz enabled! CTRL0=%08lx CTRL1=%08lx\n",
+                  rd32(sdio->s_SDIO, EMMC_CONTROL0),
+                  rd32(sdio->s_SDIO, EMMC_CONTROL1)));
+        }
     }
 
     D(bug("[WiFi] SDIO @ %08lx\n", (ULONG)sdio));

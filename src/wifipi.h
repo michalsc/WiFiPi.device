@@ -52,6 +52,9 @@ struct WiFiBase
     UBYTE *             w_NetworkConfigVar;
     ULONG               w_NetworkConfigLength;
     struct NetworkConfig    w_NetworkConfig;
+    UBYTE               w_IsPi5;
+    UBYTE               w_DiagStep;
+    ULONG               w_DiagVal;
 };
 
 struct WiFiNetwork {
