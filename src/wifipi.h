@@ -41,12 +41,10 @@ struct WiFiBase
     struct WiFiUnit *   w_Unit;
     struct Library *    w_DosBase;
     APTR                w_DeviceTreeBase;
+    APTR                w_MailBoxBase;
     APTR                w_SDIOBase;
-    APTR                w_MailBox;
     APTR                w_GPIOBase;
-    APTR                w_RequestOrig;
     APTR                w_MemPool;
-    ULONG *             w_Request;
     ULONG               w_SDIOClock;
     struct SDIO *       w_SDIO;
     UBYTE *             w_NetworkConfigVar;

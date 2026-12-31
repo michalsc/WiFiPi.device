@@ -684,12 +684,10 @@ struct WiFiBase * WiFi_Init(REGARG(struct WiFiBase *base, "d0"), REGARG(BPTR seg
     WiFiBase->w_UtilityBase = OpenLibrary((CONST_STRPTR)"utility.library", 0);
     WiFiBase->w_Device.dd_Library.lib_Revision = WIFIPI_REVISION;
     
-    WiFiBase->w_RequestOrig = AllocPooled(WiFiBase->w_MemPool, 512);
-    WiFiBase->w_Request = (APTR)(((ULONG)WiFiBase->w_RequestOrig + 31) & ~31);
-
     WiFiBase->w_DeviceTreeBase = DeviceTreeBase = OpenResource((CONST_STRPTR)"devicetree.resource");
+    WiFiBase->w_MailBoxBase = OpenResource((CONST_STRPTR)"mailbox.resource");
 
-    if (DeviceTreeBase)
+    if (DeviceTreeBase && WiFiBase->w_MailBoxBase)
     {
         APTR key;
 
@@ -699,51 +697,17 @@ struct WiFiBase * WiFi_Init(REGARG(struct WiFiBase *base, "d0"), REGARG(BPTR seg
         if (key)
         {
             const ULONG *reg  = DT_GetPropValue(DT_FindProperty(key, (CONST_STRPTR)"reg"));
-            const ULONG *mbox = DT_GetPropValue(DT_FindProperty(key, (CONST_STRPTR)"mbox-reg"));
             const ULONG *clk  = DT_GetPropValue(DT_FindProperty(key, (CONST_STRPTR)"clock-hz"));
 
             WiFiBase->w_IsPi5     = 1;
             WiFiBase->w_SDIOBase  = reg  ? (APTR)reg[0]  : (APTR)0xf2300000;
-            WiFiBase->w_MailBox   = mbox ? (APTR)mbox[0] : (APTR)0xf2013880;
             WiFiBase->w_GPIOBase  = NULL;
             WiFiBase->w_SDIOClock = 200000000UL; /* BCM2712 clk-emmc2 / CAP0[15:8]=0xC8 = 200 MHz */
             (void)clk;
             DT_CloseKey(key);
 
-            D(bug("[WiFi] Pi 5 BCM2712 SDIO2 @ %08lx, Mailbox @ %08lx, clk=%ld MHz\n",
-                  (ULONG)WiFiBase->w_SDIOBase, (ULONG)WiFiBase->w_MailBox, WiFiBase->w_SDIOClock / 1000000));
-        }
-        else
-        {
-        /* Get VC4 physical address of mailbox interface. Subsequently it will be translated to m68k physical address */
-        key = DT_OpenKey((CONST_STRPTR)"/aliases");
-        if (key)
-        {
-            CONST_STRPTR mbox_alias = DT_GetPropValue(DT_FindProperty(key, (CONST_STRPTR)"mailbox"));
-
-            DT_CloseKey(key);
-            
-            if (mbox_alias != NULL)
-            {
-                key = DT_OpenKey(mbox_alias);
-
-                if (key)
-                {
-                    int address_cells = 1;
-
-                    const ULONG * addr = GetPropValueRecursive(key, (CONST_STRPTR)"#address-cells", DeviceTreeBase);
-                   
-                    if (addr != NULL)
-                        address_cells = *addr;
-
-                    const ULONG *reg = DT_GetPropValue(DT_FindProperty(key, (CONST_STRPTR)"reg"));
-
-                    WiFiBase->w_MailBox = (APTR)reg[address_cells - 1];
-
-                    DT_CloseKey(key);
-                }
-            }
-            DT_CloseKey(key);
+            D(bug("[WiFi] Pi 5 BCM2712 SDIO2 @ %08lx, clk=%ld MHz\n",
+                  (ULONG)WiFiBase->w_SDIOBase, WiFiBase->w_SDIOClock / 1000000));
         }
 
         /* Open /aliases and find out the "link" to the emmc */
@@ -812,22 +776,22 @@ struct WiFiBase * WiFi_Init(REGARG(struct WiFiBase *base, "d0"), REGARG(BPTR seg
             const ULONG * addr = GetPropValueRecursive(key, (CONST_STRPTR)"#address-cells", DeviceTreeBase);
             const ULONG * cpu_addr = DT_GetPropValue(DT_FindProperty(DT_OpenKey((CONST_STRPTR)"/"), (CONST_STRPTR)"#address-cells"));
             
-            if (addr != NULL)
+            if (addr != NULL) {
                 address_cells = *addr;
+            }
 
-            if (cpu_addr != NULL)
+            if (cpu_addr != NULL) {
                 cpu_address_cells = *cpu_addr;
+            }
 
             const ULONG *reg = DT_GetPropValue(DT_FindProperty(key, (CONST_STRPTR)"ranges"));
 
             ULONG phys_vc4 = reg[address_cells - 1];
             ULONG phys_cpu = reg[address_cells + cpu_address_cells - 1];
 
-            WiFiBase->w_MailBox = (APTR)((ULONG)WiFiBase->w_MailBox - phys_vc4 + phys_cpu);
             WiFiBase->w_SDIOBase = (APTR)((ULONG)WiFiBase->w_SDIOBase - phys_vc4 + phys_cpu);
             WiFiBase->w_GPIOBase = (APTR)((ULONG)WiFiBase->w_GPIOBase - phys_vc4 + phys_cpu);
 
-            D(bug("[WiFi]   Mailbox at %08lx\n", (ULONG)WiFiBase->w_MailBox));
             D(bug("[WiFi]   SDIO regs at %08lx\n", (ULONG)WiFiBase->w_SDIOBase));
             D(bug("[WiFi]   GPIO regs at %08lx\n", (ULONG)WiFiBase->w_GPIOBase));
 
@@ -898,7 +862,6 @@ struct WiFiBase * WiFi_Init(REGARG(struct WiFiBase *base, "d0"), REGARG(BPTR seg
             D(bug(" %ld", get_extgpio_state(i, WiFiBase)));
         }
         D(bug("\n"));
-        } /* end Pi 3/4 else */
 
         if (FindTask(NULL)->tc_Node.ln_Type == NT_PROCESS)
         {
